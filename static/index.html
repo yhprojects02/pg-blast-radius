@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PG Blast Radius - PostgreSQL Lock-Queue Simulator</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="#workbench" class="brand">PG Blast Radius</a>
+      <nav class="topnav" aria-label="Workspace sections">
+        <a href="#workbench">Simulator</a>
+        <a href="#findings">Statements</a>
+        <a href="#rewrite">Safe rewrite</a>
+        <a href="#history">Audit log</a>
+      </nav>
+      <div class="storage-indicator" id="storageIndicator">Checking database...</div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <section id="workbench" class="workbench-grid" aria-label="Migration simulator">
+      <div class="panel editor-panel">
+        <div class="panel-head">
+          <h1>Simulate PostgreSQL lock cascades before deployment</h1>
+          <p class="subtitle">Paste any DDL migration to inspect table lock modes, FIFO queue pile-up behind slow queries, and an auto-rewritten zero-downtime plan.</p>
+        </div>
+
+        <div class="control-row">
+          <label class="field">
+            <span class="field-label">Preset scenario</span>
+            <select id="presetSelect" class="select-input"></select>
+          </label>
+          <label class="field">
+            <span class="field-label">Audit title</span>
+            <input id="titleInput" class="text-input" type="text" value="Orders index &amp; amount precision upgrade" maxlength="120" />
+          </label>
+        </div>
+
+        <label class="field sql-field">
+          <span class="field-label">PostgreSQL migration script</span>
+          <textarea id="sqlInput" class="sql-editor" spellcheck="false" rows="7"></textarea>
+        </label>
+
+        <div class="sliders-row">
+          <label class="slider-field">
+            <div class="slider-meta">
+              <span class="field-label">Active analytics query duration</span>
+              <span class="mono-val" id="longQueryValue">5.0s</span>
+            </div>
+            <input id="longQuerySlider" type="range" min="1.0" max="8.0" step="0.5" value="5.0" />
+          </label>
+
+          <label class="slider-field">
+            <div class="slider-meta">
+              <span class="field-label">Production traffic rate</span>
+              <span class="mono-val" id="qpsValue">85 QPS</span>
+            </div>
+            <input id="qpsSlider" type="range" min="10" max="300" step="5" value="85" />
+          </label>
+        </div>
+
+        <div class="action-bar">
+          <label class="checkbox-label">
+            <input id="persistToggle" type="checkbox" checked />
+            <span>Save audit to PostgreSQL</span>
+          </label>
+          <button id="analyzeBtn" class="primary-btn" type="button">Analyze migration</button>
+        </div>
+      </div>
+
+      <div class="panel timeline-panel">
+        <div class="metrics-strip" id="metricsStrip">
+          <div class="metric-cell">
+            <span class="field-label">Blast score</span>
+            <strong class="metric-big" id="metricScore">--</strong>
+          </div>
+          <div class="metric-cell">
+            <span class="field-label">Highest lock</span>
+            <strong class="metric-lock" id="metricLock">--</strong>
+          </div>
+          <div class="metric-cell">
+            <span class="field-label">Outage window</span>
+            <strong class="metric-val" id="metricOutage">--</strong>
+          </div>
+          <div class="metric-cell">
+            <span class="field-label">Blocked requests</span>
+            <strong class="metric-val" id="metricBlocked">--</strong>
+          </div>
+        </div>
+
+        <div class="timeline-head">
+          <h2>FIFO lock-queue timeline (10s window)</h2>
+          <div class="segmented" role="tablist" aria-label="Simulation mode">
+            <button type="button" role="tab" aria-selected="true" class="seg-opt is-active" data-mode="unsafe">Current script</button>
+            <button type="button" role="tab" aria-selected="false" class="seg-opt" data-mode="safe">Safe rewrite</button>
+          </div>
+        </div>
+
+        <div class="timeline-legend">
+          <span class="legend-item"><i class="swatch swatch-run"></i>Running</span>
+          <span class="legend-item"><i class="swatch swatch-wait"></i>Waiting on lock</span>
+          <span class="legend-item"><i class="swatch swatch-block"></i>Blocked in FIFO queue</span>
+          <span class="legend-item"><i class="swatch swatch-abort"></i>Aborted by lock_timeout</span>
+        </div>
+
+        <div id="timelineCanvas" class="timeline-canvas" aria-live="polite"></div>
+
+        <div class="conflict-summary" id="conflictSummary"></div>
+      </div>
+    </section>
+
+    <section id="findings" class="panel section-block">
+      <div class="section-head">
+        <h2>Statement lock breakdown</h2>
+        <p class="section-note">Each DDL statement mapped to its PostgreSQL table lock mode and rewrite hazard.</p>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Target</th>
+              <th>Lock mode</th>
+              <th>Risk</th>
+              <th>Hazard &amp; explanation</th>
+            </tr>
+          </thead>
+          <tbody id="findingsBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="rewrite" class="split-two">
+      <div class="panel section-block">
+        <div class="section-head-inline">
+          <h2>Auto-rewritten safe migration plan</h2>
+          <button id="copySafeBtn" class="subtle-link-btn" type="button">Copy SQL</button>
+        </div>
+        <pre id="safeSqlOutput" class="code-block"></pre>
+      </div>
+
+      <div class="panel section-block">
+        <div class="section-head">
+          <h2>Connected PostgreSQL catalog</h2>
+          <p class="section-note" id="catalogMeta">Live relation statistics from BranchLah PostgreSQL.</p>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Table</th>
+                <th>Live rows</th>
+                <th>Total size</th>
+              </tr>
+            </thead>
+            <tbody id="catalogBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="history" class="panel section-block">
+      <div class="section-head">
+        <h2>Recent persisted audits</h2>
+        <p class="section-note">Click any saved run to reload its SQL script into the simulator.</p>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Title</th>
+              <th>Lock mode</th>
+              <th>Blast score</th>
+              <th>Outage</th>
+              <th>Saved at</th>
+            </tr>
+          </thead>
+          <tbody id="historyBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js" type="module"></script>
+</body>
+</html>
